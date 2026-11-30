@@ -29,10 +29,12 @@
 
 1. 完全退出游戏
 2. 打开游戏目录 `ChainedTogether\Binaries\Win64`
-3. 备份原有 `d3d12.dll`（重命名为 `d3d12.dll.bak`）
-4. 将 Release 中的 `d3d12.dll` 复制进去
-5. Steam 启动 → 选择 **Chained Together (DirectX 12)**
-6. 进游戏按 **Insert** 呼出菜单
+3. 将 Release 中的 `d3d12.dll` 复制进去
+4. Steam 启动 → 选择 **Chained Together (DirectX 12)**
+5. 进游戏按 **Insert** 呼出菜单
+
+> 原版游戏目录里**没有** `d3d12.dll`（游戏默认调用 `C:\Windows\System32\d3d12.dll`），本模组只是新增一个同名代理 dll，因此不需要备份任何原文件。
+> 卸载：直接删除该目录下的 `d3d12.dll` 即可，游戏会自动回退到系统自带的 d3d12.dll。
 
 详细图文说明见 `docs/安装教程.txt`。
 
