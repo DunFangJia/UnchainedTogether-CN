@@ -121,6 +121,7 @@ namespace big
 
 	// 传送请求（渲染/消息线程发起，游戏主线程执行）
 	static volatile uint32_t g_tp_request_seq = 0;
+	static bool g_teleport_teammates = false; // 传送时带上队友（需本机为房主/服务器）
 	static uint32_t g_tp_executed_seq         = 0;
 	static SDK::FVector g_tp_target{};
 
@@ -398,7 +399,15 @@ namespace big
 	{
 		SDK::FRotator unused{};
 		SDK::FHitResult unused2{};
-		Pawn->SetActorLocationAndRotation_UpdateTarget_(new_position, unused, false, true, &unused2);
+		SDK::FVector target = new_position;
+		target.Z += 15.0; // 抬高一点，避免落地瞬间脚陷进地形
+		Pawn->SetActorLocationAndRotation_UpdateTarget_(target, unused, false, true, &unused2);
+		// 传送后清理角色状态：残余速度清零 + 重新检测站立，避免卡脚 / 悬浮
+		Pawn->CharacterVelocity = SDK::FVector{0.0, 0.0, 0.0};
+		Pawn->PreviousVelocity  = SDK::FVector{0.0, 0.0, 0.0};
+		Pawn->Grounded          = false;
+		Pawn->DetectGrounded();
+		Pawn->ResyncDetection_Grounded_();
 	}
 
 	static void SetPlayerPosition(SDK::ABP_Character_C* Pawn, SDK::FVector3f& new_position)
@@ -605,6 +614,25 @@ namespace big
 				if (g_pawn)
 				{
 					SetPlayerPosition(g_pawn, target);
+					if (g_teleport_teammates && Level)
+					{
+						int mate_idx = 0;
+						for (SDK::AActor* Actor : Level->Actors)
+						{
+							if (!Actor || Actor == g_pawn)
+								continue;
+							if (Actor->IsA(SDK::ABP_Character_C::StaticClass()))
+							{
+								auto* mate = static_cast<SDK::ABP_Character_C*>(Actor);
+								SDK::FVector mate_target = target;
+								// 按队列错开一点，避免和房主叠在一起
+								mate_target.X += 70.0 * ((mate_idx % 3) + 1);
+								mate_target.Y += 70.0 * (mate_idx / 3);
+								SetPlayerPosition(mate, mate_target);
+								mate_idx++;
+							}
+						}
+					}
 				}
 				g_tp_executed_seq = g_tp_request_seq;
 			}
@@ -1290,6 +1318,7 @@ namespace big
 						}
 
 						ImGui::SeparatorText("传送");
+						ImGui::Checkbox("传送时带上队友（房主有效）", &g_teleport_teammates);
 
 						// Show the player's current position
 						ImGui::Text("玩家坐标：X: %.2f | Y: %.2f | Z: %.2f",

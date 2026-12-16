@@ -61,11 +61,11 @@ using namespace UC;
 */
 namespace Offsets
 {
-	constexpr int32 GObjects          = 0x06E644F0;
-	constexpr int32 AppendString      = 0x00C80E00;
-	constexpr int32 GNames            = 0x06DBE140;
-	constexpr int32 GWorld            = 0x06FD1448;
-	constexpr int32 ProcessEvent      = 0x00E3B450;
+	constexpr int32 GObjects          = 0x06E70E30;
+	constexpr int32 AppendString      = 0x00C80FC0;
+	constexpr int32 GNames            = 0x06DCAA80;
+	constexpr int32 GWorld            = 0x06FDDD88;
+	constexpr int32 ProcessEvent      = 0x00E3B610;
 	constexpr int32 ProcessEventIdx   = 0x0000004D;
 }
 
