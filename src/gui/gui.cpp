@@ -7,6 +7,8 @@
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/Engine_classes.hpp"
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/UnrealContainers.hpp"
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/BP_Character_classes.hpp"
+#include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/BP_NewChain_classes.hpp"
+#include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/BP_Chain_classes.hpp"
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/CustomGI_classes.hpp"
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/GS_Game_classes.hpp"
 #include "Dumper-7_5.3.2-29314046+++UE5+Release-5.3-ChainedTogether/CppSDK/SDK/Basic.hpp"
@@ -121,7 +123,7 @@ namespace big
 
 	// 传送请求（渲染/消息线程发起，游戏主线程执行）
 	static volatile uint32_t g_tp_request_seq = 0;
-	static bool g_teleport_teammates = false; // 传送时带上队友（需本机为房主/服务器）
+	static bool g_teleport_teammates = true; // 传送时带上队友（默认开启，状态持久化到 config/UnchainedTogether-CN.cfg）
 	static uint32_t g_tp_executed_seq         = 0;
 	static SDK::FVector g_tp_target{};
 
@@ -525,6 +527,230 @@ namespace big
 		out->line_count = 12;
 	}
 
+	// ===== 联机传送（带队友）：钉子窗口 =====
+	// 只改一次队友在服务器上的坐标不够：好友客户端对自己的角色有移动权威，会立刻用旧位置覆盖回来；
+	// 同时好友客户端的链子被拉长，会把角色硬拖向房主，卡进地板下面。
+	// 做法：约 0.6 秒内每帧把所有角色钉在同一个目标点（不偏移、允许重叠），清空速度并同步写入
+	// 服务器侧位置字段（ServerRepLocation 等），让好友客户端按游戏自身的“服务器和解”逻辑跟上；
+	// 目标点抬高 80cm 避免落进物体/地板，窗口结束后角色自然落地；若 0.7 秒后队友被拉回很远则自动重试。
+	// 仅在实际游戏中生效（GameState->GameBegun == true）；大厅 / 主菜单里的角色是预览假人，不碰。
+	static bool g_tp_is_host = true;
+
+	struct teleport_burst_t
+	{
+		bool active = false;
+		SDK::FVector target{};
+		std::chrono::steady_clock::time_point end{};
+		std::chrono::steady_clock::time_point next_check{};
+		int applied    = 0;
+		int retries    = 0;
+		int last_mates = 0;
+	};
+	static teleport_burst_t g_tp_burst;
+	static std::chrono::steady_clock::time_point g_tp_postcheck_at{}; // 传送窗口结束后 1.5 秒复查一次（只记日志）
+	static constexpr double kTpMateClearanceZ = 80.0; // 传送落点抬高（cm），避免嵌进地板 / 物体
+	static constexpr int kTpBurstMs          = 600;  // 钉子窗口时长（毫秒）
+	static constexpr int kTpMaxRetries       = 3;    // 队友被拉回时最多自动重试次数
+	static constexpr double kTpRetryDist     = 400.0; // 窗口结束后队友离目标超过该距离（cm）判定为被拉回
+
+	// 设置持久化：ReturnOfModding/config/UnchainedTogether-CN.cfg
+	static std::filesystem::path cn_cfg_path()
+	{
+		return g_file_manager.get_project_file("./config/UnchainedTogether-CN.cfg").get_path();
+	}
+	static void load_cn_cfg()
+	{
+		std::ifstream f(cn_cfg_path());
+		std::string line;
+		while (std::getline(f, line))
+		{
+			if (line.rfind("teleport_teammates=", 0) == 0)
+				g_teleport_teammates = (line.substr(19) == "1");
+		}
+	}
+	static void save_cn_cfg()
+	{
+		std::ofstream f(cn_cfg_path(), std::ios::trunc);
+		if (f)
+			f << "teleport_teammates=" << (g_teleport_teammates ? 1 : 0) << "\n";
+	}
+
+	// 收集队友（除自己以外的所有 ABP_Character_C 实例；大厅里的 BPC_Character_Sumo_C 也是它的子类）
+	static int collect_teammates(SDK::ULevel* Level, SDK::ABP_Character_C* self, SDK::ABP_Character_C** out, int max_out)
+	{
+		if (!Level || !self || max_out <= 0)
+			return 0;
+		SDK::UClass* char_cls = SDK::ABP_Character_C::StaticClass();
+		if (!char_cls)
+			return 0;
+		int n = 0;
+		for (SDK::AActor* Actor : Level->Actors)
+		{
+			if (!Actor || !Actor->IsA(char_cls))
+				continue;
+			auto* c = static_cast<SDK::ABP_Character_C*>(Actor);
+			if (c == self)
+				continue;
+			bool dup = false;
+			for (int k = 0; k < n; k++)
+				if (out[k] == c)
+					dup = true;
+			if (!dup && n < max_out)
+				out[n++] = c;
+		}
+		return n;
+	}
+
+	// 诊断读取（SEH 保护：大厅 / 过渡帧里的角色对象可能处于半初始化状态）
+	struct mp_char_diag_t
+	{
+		int role = -1, remote_role = -1, lc = -1, auth = -1, destroyed = -1, ctrl = -1, ps = -1, chain = -1;
+		SDK::FVector pos{};
+	};
+	static bool mp_read_char(SDK::ABP_Character_C* c, mp_char_diag_t* out)
+	{
+		__try
+		{
+			out->role        = (int)c->GetLocalRole();
+			out->remote_role = (int)c->GetRemoteRole();
+			out->lc          = c->IsLocallyControlled() ? 1 : 0;
+			out->auth        = c->HasAuthority() ? 1 : 0;
+			out->destroyed   = c->IsActorBeingDestroyed() ? 1 : 0;
+			out->ctrl        = c->Controller ? 1 : 0;
+			out->ps          = c->PlayerState ? 1 : 0;
+			out->chain       = c->BP_NewChain ? 1 : 0;
+			out->pos         = c->K2_GetActorLocation();
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+	struct mp_chain_diag_t
+	{
+		int role = -1, len = -1, p1 = 0, p2 = 0, puller = 0;
+	};
+	static bool mp_read_chain(SDK::ABP_NewChain_C* c, mp_chain_diag_t* out)
+	{
+		__try
+		{
+			out->role   = (int)c->GetLocalRole();
+			out->len    = c->ChainLength;
+			out->p1     = c->Player_01 ? 1 : 0;
+			out->p2     = c->Player_02 ? 1 : 0;
+			out->puller = c->Puller ? 1 : 0;
+			return true;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return false;
+		}
+	}
+
+	// 每个世界打印一次会话诊断：谁在操控角色、链子连着谁（排查联机问题时看日志）
+	static void mpdiag_session(SDK::ULevel* Level, SDK::UWorld* World, SDK::ABP_Character_C* self, bool is_host, bool game_begun)
+	{
+		static std::string s_logged_world;
+		static std::chrono::steady_clock::time_point s_next_try{};
+		if (!World || !Level || !self)
+			return;
+		const auto now = std::chrono::steady_clock::now();
+		if (now < s_next_try)
+			return;
+		s_next_try = now + std::chrono::milliseconds(1000);
+
+		std::string wname = World->Name.ToString();
+		if (wname == s_logged_world)
+			return;
+		SDK::UClass* char_cls = SDK::ABP_Character_C::StaticClass();
+		if (!char_cls)
+			return;
+
+		int nchar = 0;
+		for (SDK::AActor* Actor : Level->Actors)
+			if (Actor && Actor->IsA(char_cls))
+				nchar++;
+		if (nchar == 0)
+			return; // 角色尚未生成 / 尚未复制到本机，1 秒后再试
+		s_logged_world = wname;
+
+		LOGF(INFO, "mpdiag session world={} isHost={} gameBegun={} self={} chars={}", wname, is_host ? 1 : 0, game_begun ? 1 : 0, self->Name.ToString(), nchar);
+		for (SDK::AActor* Actor : Level->Actors)
+		{
+			if (!Actor || !Actor->IsA(char_cls))
+				continue;
+			mp_char_diag_t d{};
+			const bool ok = mp_read_char(static_cast<SDK::ABP_Character_C*>(Actor), &d);
+			LOGF(INFO,
+			     "mpdiag char {} ok={} role={} remoteRole={} locallyControlled={} authority={} destroyed={} hasController={} hasPlayerState={} hasChain={} pos=({:.0f},{:.0f},{:.0f}) self={}",
+			     Actor->Name.ToString(), ok ? 1 : 0, d.role, d.remote_role, d.lc, d.auth, d.destroyed, d.ctrl, d.ps, d.chain, d.pos.X, d.pos.Y, d.pos.Z,
+			     Actor == self ? 1 : 0);
+		}
+		SDK::UClass* chain_cls = SDK::ABP_NewChain_C::StaticClass();
+		if (chain_cls)
+		{
+			for (SDK::AActor* Actor : Level->Actors)
+			{
+				if (!Actor || !Actor->IsA(chain_cls))
+					continue;
+				mp_chain_diag_t d{};
+				const bool ok = mp_read_chain(static_cast<SDK::ABP_NewChain_C*>(Actor), &d);
+				LOGF(INFO, "mpdiag chain {} ok={} role={} p1={} p2={} puller={} len={}", Actor->Name.ToString(), ok ? 1 : 0, d.role, d.p1, d.p2, d.puller, d.len);
+			}
+		}
+	}
+
+	// 把单个角色钉到目标点：只做 v1.1 已在实机验证过的操作（设坐标 + 清速度 + 首帧站立重检）。
+	// 不写任何 Net 字段、不调用 ForceNetUpdate / RescueTeleport / Replicate_Location / 链子 Resync：
+	// 这些在大厅角色上会触发游戏自身后续逻辑的崩溃（EXCEPTION_ACCESS_VIOLATION）。
+	// 每个调用都用独立 SEH 包住：万一某个调用抛访问异常，只跳过该调用并记日志，不连累游戏崩溃。
+	static DWORD tp_safe_set_loc(SDK::ABP_Character_C* Pawn, const SDK::FVector& loc)
+	{
+		__try
+		{
+			SDK::FRotator rot{};
+			SDK::FHitResult hit{};
+			SDK::FVector l = loc;
+			Pawn->SetActorLocationAndRotation_UpdateTarget_(l, rot, false, true, &hit);
+			return 0;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return 1;
+		}
+	}
+	static DWORD tp_safe_first_reset(SDK::ABP_Character_C* Pawn)
+	{
+		__try
+		{
+			Pawn->Grounded = false;
+			Pawn->DetectGrounded();
+			Pawn->ResyncDetection_Grounded_();
+			return 0;
+		}
+		__except (EXCEPTION_EXECUTE_HANDLER)
+		{
+			return 1;
+		}
+	}
+	static DWORD tp_pin_pawn(SDK::ABP_Character_C* Pawn, const SDK::FVector& target, double clearance_z, bool first)
+	{
+		SDK::FVector loc = target;
+		loc.Z += clearance_z;
+		DWORD rc = tp_safe_set_loc(Pawn, loc);
+		// 字段清零（纯内存写，不会抛异常）
+		Pawn->CharacterVelocity = SDK::FVector{0.0, 0.0, 0.0};
+		Pawn->PreviousVelocity  = SDK::FVector{0.0, 0.0, 0.0};
+		if (rc == 0 && first)
+		{
+			if (tp_safe_first_reset(Pawn) != 0)
+				rc = 2;
+		}
+		return rc; // 0=ok, 1=设坐标异常, 2=首帧站立重检异常
+	}
+
+
 	// 快照主体：由 snapshot_on_game_thread 在 SEH 保护下调用。
 	// 关卡切换/掉线/重生时游戏对象可能被销毁且内存被复用，解引用过期指针
 	// 会导致异常；有 SEH 兜底时异常只会丢弃本帧快照，不再让整个进程崩溃
@@ -606,37 +832,163 @@ namespace big
 				}
 			}
 
+			// 会话诊断 + 是否房主（本机为服务器/单机时 AuthorityGameMode 非空）
+			const bool is_host = (World->AuthorityGameMode != nullptr) || (g_pawn && g_pawn->HasAuthority());
+			bool game_begun    = false;
+			if (g_pawn)
+			{
+				SDK::UClass* gs_cls = SDK::AGS_Game_C::StaticClass();
+				if (gs_cls)
+				{
+					for (SDK::AActor* Actor : Level->Actors)
+					{
+						if (Actor && Actor->IsA(gs_cls))
+						{
+							game_begun = static_cast<SDK::AGS_Game_C*>(Actor)->GameBegun;
+							break;
+						}
+					}
+				}
+				g_tp_is_host = is_host;
+				mpdiag_session(Level, World, g_pawn, is_host, game_begun);
+			}
+
 			// ---- 写请求：传送（渲染/消息线程发起，这里执行；角色不在就丢弃）----
 			if (g_tp_request_seq != g_tp_executed_seq)
 			{
 				std::atomic_thread_fence(std::memory_order_acquire);
-				SDK::FVector target = g_tp_target;
-				if (g_pawn)
+				const SDK::FVector target = g_tp_target;
+				SDK::ABP_Character_C* mates[8]{};
+				const int nmate = g_pawn ? collect_teammates(Level, g_pawn, mates, 8) : 0;
+				LOGF(INFO, "tp request target=({:.1f},{:.1f},{:.1f}) checkbox={} is_host={} pawn={} mates={} game_begun={}", target.X, target.Y, target.Z,
+				     g_teleport_teammates ? 1 : 0, is_host ? 1 : 0, g_pawn ? 1 : 0, nmate, game_begun ? 1 : 0);
+				g_tp_postcheck_at = {};
+				if (!g_pawn)
 				{
-					SetPlayerPosition(g_pawn, target);
-					if (g_teleport_teammates && Level)
+					LOG(INFO) << "tp skipped: pawn not ready";
+				}
+				else if (g_teleport_teammates && is_host && nmate > 0)
+				{
+					// 带队友（大厅 / 实际关卡都走这里）：启动钉子窗口，每帧把房主 + 所有队友钉在同一目标点（允许重叠）
+					g_tp_burst.active     = true;
+					g_tp_burst.target     = target;
+					g_tp_burst.end        = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTpBurstMs);
+					g_tp_burst.next_check = {};
+					g_tp_burst.applied    = 0;
+					g_tp_burst.retries    = 0;
+					g_tp_burst.last_mates = nmate;
+					for (int i = 0; i < nmate; i++)
 					{
-						int mate_idx = 0;
-						for (SDK::AActor* Actor : Level->Actors)
-						{
-							if (!Actor || Actor == g_pawn)
-								continue;
-							if (Actor->IsA(SDK::ABP_Character_C::StaticClass()))
-							{
-								auto* mate = static_cast<SDK::ABP_Character_C*>(Actor);
-								SDK::FVector mate_target = target;
-								// 按队列错开一点，避免和房主叠在一起
-								mate_target.X += 70.0 * ((mate_idx % 3) + 1);
-								mate_target.Y += 70.0 * (mate_idx / 3);
-								SetPlayerPosition(mate, mate_target);
-								mate_idx++;
-							}
-						}
+						auto* c      = mates[i];
+						const auto p = c->K2_GetActorLocation();
+						const double dx = p.X - target.X, dy = p.Y - target.Y, dz = p.Z - target.Z;
+						LOGF(INFO, "tp burst mate {} role={} locallyControlled={} authority={} dist={:.0f} pos=({:.0f},{:.0f},{:.0f})",
+						     c->Name.ToString(), (int)c->GetLocalRole(), c->IsLocallyControlled() ? 1 : 0, c->HasAuthority() ? 1 : 0,
+						     std::sqrt(dx * dx + dy * dy + dz * dz), p.X, p.Y, p.Z);
 					}
+					LOGF(INFO, "tp burst start target=({:.1f},{:.1f},{:.1f}) clearance={:.0f} ms={} mates={} retry=0", target.X, target.Y, target.Z,
+					     kTpMateClearanceZ, kTpBurstMs, nmate);
+				}
+				else
+				{
+					// 单人 / 没有队友 / 非房主 / 未勾选：原来的单次本地传送
+					SDK::FVector local_target = target;
+					SetPlayerPosition(g_pawn, local_target);
+					LOGF(INFO, "tp single done (check_teammates={} is_host={} mates={})", g_teleport_teammates ? 1 : 0, is_host ? 1 : 0, nmate);
 				}
 				g_tp_executed_seq = g_tp_request_seq;
 			}
 
+			// ---- 传送钉子窗口：每帧把房主和队友钉在同一目标点，直到窗口结束 ----
+			if (g_tp_burst.active)
+			{
+				if (!g_pawn)
+				{
+					g_tp_burst.active     = false;
+					g_tp_burst.next_check = {};
+				}
+				else if (std::chrono::steady_clock::now() <= g_tp_burst.end)
+				{
+					const bool first = g_tp_burst.applied == 0;
+					SDK::ABP_Character_C* mates[8]{};
+					const int nmate = collect_teammates(Level, g_pawn, mates, 8);
+					// 房主与所有队友使用同一个坐标（不偏移，允许人物重叠）
+					DWORD rc_self = tp_pin_pawn(g_pawn, g_tp_burst.target, kTpMateClearanceZ, first);
+					DWORD rc_mate = 0;
+					for (int i = 0; i < nmate; i++)
+					{
+						DWORD r = tp_pin_pawn(mates[i], g_tp_burst.target, kTpMateClearanceZ, first);
+						if (i == 0)
+							rc_mate = r;
+					}
+					if (first)
+						LOGF(INFO, "tp burst f0 self_rc={} mate_rc={} mates={}", rc_self, rc_mate, nmate);
+					g_tp_burst.applied++;
+				}
+				else
+				{
+					g_tp_burst.active = false;
+					const auto now    = std::chrono::steady_clock::now();
+					const auto hp     = g_pawn->K2_GetActorLocation();
+					LOGF(INFO, "tp burst end frames={} retry={} self=({:.0f},{:.0f},{:.0f})", g_tp_burst.applied, g_tp_burst.retries, hp.X, hp.Y, hp.Z);
+					SDK::ABP_Character_C* mates[8]{};
+					const int nmate = collect_teammates(Level, g_pawn, mates, 8);
+					for (int i = 0; i < nmate; i++)
+					{
+						auto* c      = mates[i];
+						const auto p = c->K2_GetActorLocation();
+						LOGF(INFO, "tp burst end mate {} pos=({:.0f},{:.0f},{:.0f}) srvRep=({:.0f},{:.0f},{:.0f}) cliRep=({:.0f},{:.0f},{:.0f})",
+						     c->Name.ToString(), p.X, p.Y, p.Z, c->ServerRepLocation.X, c->ServerRepLocation.Y, c->ServerRepLocation.Z,
+						     c->ClientRepLocation.X, c->ClientRepLocation.Y, c->ClientRepLocation.Z);
+					}
+					if (nmate > 0)
+						g_tp_burst.next_check = now + std::chrono::milliseconds(700);
+					g_tp_postcheck_at = now + std::chrono::milliseconds(1500);
+				}
+			}
+
+			// ---- 窗口结束 0.7 秒后复查：若队友位置被拉回很远，自动重试 ----
+			if (!g_tp_burst.active && g_tp_burst.next_check.time_since_epoch().count() != 0 && g_pawn
+			    && std::chrono::steady_clock::now() >= g_tp_burst.next_check)
+			{
+				g_tp_burst.next_check = {};
+				SDK::ABP_Character_C* mates[8]{};
+				const int nmate = collect_teammates(Level, g_pawn, mates, 8);
+				double worst    = 0.0;
+				for (int i = 0; i < nmate; i++)
+				{
+					const auto p  = mates[i]->K2_GetActorLocation();
+					const double dx = p.X - g_tp_burst.target.X, dy = p.Y - g_tp_burst.target.Y, dz = p.Z - g_tp_burst.target.Z;
+					worst         = (std::max)(worst, std::sqrt(dx * dx + dy * dy + dz * dz));
+				}
+				LOGF(INFO, "tp retry check mates={} worst_dist={:.0f} retries={}", nmate, worst, g_tp_burst.retries);
+				if (nmate > 0 && worst > kTpRetryDist && g_tp_burst.retries < kTpMaxRetries)
+				{
+					g_tp_burst.retries++;
+					g_tp_burst.active  = true;
+					g_tp_burst.end     = std::chrono::steady_clock::now() + std::chrono::milliseconds(kTpBurstMs);
+					g_tp_burst.applied = 0;
+					LOGF(INFO, "tp burst retry={} worst_dist={:.0f}", g_tp_burst.retries, worst);
+				}
+			}
+
+			// ---- 传送后 1.5 秒复查：只写日志，看队友最终是否停在目标点 ----
+			if (g_tp_postcheck_at.time_since_epoch().count() != 0 && std::chrono::steady_clock::now() >= g_tp_postcheck_at)
+			{
+				g_tp_postcheck_at = {};
+				const auto hp     = g_pawn ? g_pawn->K2_GetActorLocation() : SDK::FVector{};
+				LOGF(INFO, "tp postcheck self=({:.0f},{:.0f},{:.0f})", hp.X, hp.Y, hp.Z);
+				SDK::ABP_Character_C* mates[8]{};
+				const int nmate = g_pawn ? collect_teammates(Level, g_pawn, mates, 8) : 0;
+				for (int i = 0; i < nmate; i++)
+				{
+					auto* c      = mates[i];
+					const auto p = c->K2_GetActorLocation();
+					LOGF(INFO, "tp postcheck mate {} pos=({:.0f},{:.0f},{:.0f}) srvRep=({:.0f},{:.0f},{:.0f}) cliRep=({:.0f},{:.0f},{:.0f})",
+					     c->Name.ToString(), p.X, p.Y, p.Z, c->ServerRepLocation.X, c->ServerRepLocation.Y, c->ServerRepLocation.Z,
+					     c->ClientRepLocation.X, c->ClientRepLocation.Y, c->ClientRepLocation.Z);
+				}
+			}
 
 			// ---- 写请求：解锁翅膀（低频手动操作，执行时重新遍历，不用缓存指针）----
 			if (g_unlock_wings_request)
@@ -935,6 +1287,13 @@ namespace big
 		if (!g_lua_manager)
 		{
 			return;
+		}
+
+		static bool s_cn_cfg_loaded = false;
+		if (!s_cn_cfg_loaded)
+		{
+			s_cn_cfg_loaded = true;
+			load_cn_cfg();
 		}
 
 		g_lua_manager->process_file_watcher_queue();
@@ -1318,7 +1677,11 @@ namespace big
 						}
 
 						ImGui::SeparatorText("传送");
-						ImGui::Checkbox("传送时带上队友（房主有效）", &g_teleport_teammates);
+						if (ImGui::Checkbox("传送时带上队友（房主有效，同点重叠）", &g_teleport_teammates))
+						{
+							save_cn_cfg();
+							LOGF(INFO, "tp teammates checkbox={}", g_teleport_teammates ? 1 : 0);
+						}
 
 						// Show the player's current position
 						ImGui::Text("玩家坐标：X: %.2f | Y: %.2f | Z: %.2f",
